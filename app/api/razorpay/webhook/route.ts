@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import { CHECKOUT_CONFIG } from '@/lib/checkout-config';
 import { sendMetaCapiEvents, hashEmail, type Utm } from '@/lib/meta-capi';
 import { resolveAttribution, type AttrLike } from '@/lib/attribution';
+import { parseOrderType } from '@/lib/order-bumps';
 
 /**
  * POST /api/razorpay/webhook
@@ -146,6 +147,8 @@ export async function POST(req: NextRequest) {
     const eventSourceUrl  = String(notes.esu ?? '') || CHECKOUT_CONFIG.capi.fallbackEventSourceUrl;
     const externalIdCookie = String(notes.uid ?? '') || undefined;
     const couponCode = String(notes.cpn ?? '');
+    // Orders created before order bumps shipped have no `ot` → challenge_only.
+    const orderType = parseOrderType(notes.ot);
 
     // L6 — re-run resolveAttribution over what create-order packed.
     // Defense-in-depth: if a future create-order regression writes stale
@@ -264,6 +267,7 @@ export async function POST(req: NextRequest) {
       purchase_event_id: paymentId,
       fbclid:            fbclid,
       occupation:        occupation,
+      order_type:        orderType,
     };
 
     // ── 7. Fire Pabbly (non-blocking) ───────────────────────────────────
@@ -333,6 +337,7 @@ export async function POST(req: NextRequest) {
       ok: true,
       paymentId,
       kind: 'client_postnatal',
+      orderType,
       pabbly: pabblyStatus,
       capi: capiStatus,
     });

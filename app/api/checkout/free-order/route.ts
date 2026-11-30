@@ -9,6 +9,7 @@ import {
   resolveAttribution,
   type AttrLike,
 } from '@/lib/attribution';
+import { parseOrderType } from '@/lib/order-bumps';
 
 /**
  * POST /api/checkout/free-order
@@ -35,7 +36,9 @@ export async function POST(req: NextRequest) {
       customer,
       utm,
       eventSourceUrl,
+      orderType: rawOrderType,
     }: {
+      orderType?: string;
       orderId?: string;
       freeOrderToken?: string;
       couponCode?: string;
@@ -68,10 +71,12 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    // HMAC verify the free-order token (issued by create-order).
+    // HMAC verify the free-order token (issued by create-order). The
+    // order_type is part of the signed string, so it can't be swapped.
+    const orderType = parseOrderType(rawOrderType);
     const expectedToken = crypto
       .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-      .update(`${orderId}|${coupon.code}|free`)
+      .update(`${orderId}|${coupon.code}|free|${orderType}`)
       .digest('hex');
     if (expectedToken !== freeOrderToken) {
       return NextResponse.json(
@@ -157,6 +162,7 @@ export async function POST(req: NextRequest) {
       purchase_event_id: paymentId,
       fbclid:            fbclid,
       occupation:        customer.occupation ?? '',
+      order_type:        orderType,
     };
 
     const webhookUrl = process.env.PABBLY_WEBHOOK_URL;
@@ -180,6 +186,7 @@ export async function POST(req: NextRequest) {
       amount: 0,
       currency: CHECKOUT_CONFIG.currency,
       freeOrder: true,
+      orderType,
     });
   } catch (err) {
     console.error('[free-order] fatal:', err);

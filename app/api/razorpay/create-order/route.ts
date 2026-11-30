@@ -11,6 +11,7 @@ import {
   truncateNote,
   type AttrLike,
 } from '@/lib/attribution';
+import { bumpsTotalRupees, getOrderType, parseBumps, type OrderType } from '@/lib/order-bumps';
 
 let razorpay: Razorpay | null = null;
 
@@ -27,10 +28,10 @@ if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
  * /api/checkout/free-order recomputes this HMAC to confirm the free order
  * is legitimate. Signing key is RAZORPAY_KEY_SECRET (server-only).
  */
-function signFreeOrder(orderId: string, couponCode: string): string {
+function signFreeOrder(orderId: string, couponCode: string, orderType: OrderType): string {
   return crypto
     .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET!)
-    .update(`${orderId}|${couponCode}|free`)
+    .update(`${orderId}|${couponCode}|free|${orderType}`)
     .digest('hex');
 }
 
@@ -77,14 +78,20 @@ export async function POST(req: NextRequest) {
     const utm: UtmBody | undefined = body.utm;
     const fbclidFromBody: string = typeof body.fbclid === 'string' ? body.fbclid : '';
 
-    let amount: number = CHECKOUT_CONFIG.amountPaise;
+    // Order bumps — prices are server-authoritative (lib/order-bumps.ts);
+    // the client only says which add-ons were ticked.
+    const bumps = parseBumps(body.bumps);
+    const orderType = getOrderType(bumps);
+    const bumpsPaise = bumpsTotalRupees(bumps) * 100;
+
+    let basePaise: number = CHECKOUT_CONFIG.amountPaise;
     const currency: string = CHECKOUT_CONFIG.currency;
     let coupon: CouponResult | null = null;
 
     if (rawCoupon.trim()) {
       coupon = validateCoupon(rawCoupon);
       if (coupon.ok) {
-        amount = coupon.finalAmountPaise;
+        basePaise = coupon.finalAmountPaise;
       }
     }
 
@@ -92,19 +99,24 @@ export async function POST(req: NextRequest) {
     // Razorpay rejects ₹0 orders. When a coupon makes the order free, we
     // bypass Razorpay entirely and return a signed token. The CheckoutForm
     // skips the Razorpay modal and calls /api/checkout/free-order.
+    // The 100%-off QA coupon covers the add-ons too, so every order_type
+    // (and its thank-you page) can be tested without paying.
     if (coupon && coupon.ok && coupon.finalAmountPaise === 0) {
       const freeOrderId = `free_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
-      const freeOrderToken = signFreeOrder(freeOrderId, coupon.code);
+      const freeOrderToken = signFreeOrder(freeOrderId, coupon.code, orderType);
       return NextResponse.json({
         orderId: freeOrderId,
         amount: 0,
         currency,
         keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
         coupon,
+        orderType,
         freeOrder: true,
         freeOrderToken,
       });
     }
+
+    const amount = basePaise + bumpsPaise;
 
     // ── Standard paid-order branch — pack notes for the webhook ────────────
     // L2 — cookie (bw_attr) is the PRIMARY attribution source. Client body
@@ -175,8 +187,9 @@ export async function POST(req: NextRequest) {
       i: resolved.utm.id,
     });
 
-    // 14 note keys, Razorpay allows 15 → 1 slot spare for L7
-    // (attribution_source) whenever we ship it.
+    // 15 note keys — Razorpay's hard limit. `ot` (order_type) took the
+    // last spare slot; any new field must be folded into an existing
+    // JSON-packed note (e.g. `cust`) rather than added as a new key.
     const notes: Record<string, string> = {
       kind: 'client_postnatal',
       cust: custNote,
@@ -192,6 +205,7 @@ export async function POST(req: NextRequest) {
       esu:  CANONICAL_CHECKOUT_URL,
       cpn:  truncateNote(coupon?.ok ? coupon.code : ''),
       uid:  truncateNote(bwUid, 64),
+      ot:   orderType,
     };
 
     const order = await razorpay.orders.create({
@@ -207,6 +221,7 @@ export async function POST(req: NextRequest) {
       currency: order.currency,
       keyId: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
       coupon,
+      orderType,
       freeOrder: false,
     });
   } catch (error) {

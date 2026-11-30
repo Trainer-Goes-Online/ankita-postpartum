@@ -18,6 +18,7 @@ import {
   ShieldCheck,
   Lock,
   CheckCircle,
+  Check,
   Tag,
   ArrowLeft,
   ArrowRight,
@@ -35,6 +36,15 @@ import type { CouponResult, CouponSuccess } from '@/lib/coupons';
 import { readUtmCookie, readUtmFromUrl, writeUtmCookie } from '@/lib/utm';
 import { writeMam } from '@/lib/mam';
 import { trackGa4EventOnce } from '@/lib/ga4';
+import {
+  BUMP_PRICES,
+  THANK_YOU_PATHS,
+  bumpsTotalRupees,
+  getOrderType,
+  parseOrderType,
+  type BumpSelection,
+  type OrderType,
+} from '@/lib/order-bumps';
 
 // ── Palette (isolated) ───────────────────────────────────────────────────────
 const C = {
@@ -183,7 +193,7 @@ function validateFields(fields: FormFields, countryCode: string): FormErrors {
 export default function NewCheckoutPage() {
   return (
     <LazyMotion features={domAnimation}>
-    <main style={{ background: C.cream, color: C.ink }} className="min-h-screen overflow-x-hidden font-body">
+    <main style={{ background: C.cream, color: C.ink }} className="min-h-screen overflow-x-clip font-body">
       {/* Razorpay checkout script — loaded here (only page that opens the modal)
           rather than site-wide, so the landing page isn't burdened with the
           Razorpay SDK's chunk cascade. afterInteractive guarantees the modal
@@ -320,9 +330,17 @@ function CheckoutGrid() {
   const [couponError, setCouponError] = useState<string | null>(null);
   const [appliedCoupon, setAppliedCoupon] = useState<CouponSuccess | null>(null);
 
-  const finalRupees = appliedCoupon
+  // Order bumps (₹500 recordings / ₹1,500 private call). Display-only maths
+  // here — create-order recomputes the charged amount server-side.
+  const [bumps, setBumps] = useState<BumpSelection>({ recording: false, call: false });
+  const bumpsRupees = bumpsTotalRupees(bumps);
+
+  // A 100%-off coupon covers the whole order (add-ons included).
+  const isFreeCoupon = !!appliedCoupon && appliedCoupon.finalAmountRupeesNumeric === 0;
+  const baseRupees = appliedCoupon
     ? appliedCoupon.finalAmountRupeesNumeric
     : CHECKOUT_CONFIG.amountRupeesNumeric;
+  const finalRupees = isFreeCoupon ? 0 : baseRupees + bumpsRupees;
 
   useEffect(() => {
     const urlUtm = readUtmFromUrl(window.location.search);
@@ -356,6 +374,45 @@ function CheckoutGrid() {
 
     return () => clearTimeout(timer);
   }, [fields, countryCode]);
+
+  // Desktop sticky order summary. If the card fits in the viewport it pins
+  // 24px from the top; if it's taller (bumps added, short laptop screens) it
+  // pins by its bottom edge instead, so the Total is always visible while
+  // the buyer scrolls the form. `top` is ignored below lg (not sticky there).
+  const summaryRef = useRef<HTMLElement>(null);
+  const [summaryTop, setSummaryTop] = useState(24);
+  useEffect(() => {
+    const el = summaryRef.current;
+    if (!el) return;
+    const GAP = 24;
+    const update = () => setSummaryTop(Math.min(GAP, window.innerHeight - el.offsetHeight - GAP));
+    update();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', update);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, []);
+
+  function toggleBump(key: keyof BumpSelection) {
+    setBumps((s) => ({ ...s, [key]: !s[key] }));
+  }
+
+  // Mobile bump bar visibility — visible from first paint (initial state
+  // false = "not in view"), hidden only while the bump cards are on screen.
+  const bumpsRef = useRef<HTMLDivElement>(null);
+  const [bumpsInView, setBumpsInView] = useState(false);
+  useEffect(() => {
+    const el = bumpsRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(([entry]) => setBumpsInView(entry.isIntersecting), {
+      threshold: 0,
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -459,6 +516,7 @@ function CheckoutGrid() {
           },
           utm: utmForOrder,
           fbclid: decodeURIComponent(fbclidForOrder),
+          bumps,
         }),
       });
       if (!orderRes.ok) {
@@ -466,16 +524,20 @@ function CheckoutGrid() {
         throw new Error(err.error ?? 'Could not initiate payment.');
       }
 
-      const { orderId, keyId, amount, currency, coupon, freeOrder, freeOrderToken } =
+      const { orderId, keyId, amount, currency, coupon, freeOrder, freeOrderToken, orderType: rawOrderType } =
         (await orderRes.json()) as {
           orderId: string;
           keyId: string;
           amount: number;
           currency: string;
           coupon: CouponResult | null;
+          orderType?: string;
           freeOrder?: boolean;
           freeOrderToken?: string;
         };
+      const orderType: OrderType = rawOrderType
+        ? parseOrderType(rawOrderType)
+        : getOrderType(bumps);
 
       if (appliedCoupon && (!coupon || !coupon.ok)) {
         throw new Error('Coupon is no longer valid. Please remove it and try again.');
@@ -490,6 +552,7 @@ function CheckoutGrid() {
           freeOrderToken,
           couponCode: coupon.code,
           dialCode: selectedCountry.dial,
+          orderType,
         });
         return;
       }
@@ -523,7 +586,7 @@ function CheckoutGrid() {
         currency,
         order_id: orderId,
         name: 'BodyWorx',
-        description: '5-Day Postpartum Recovery Challenge',
+        description: ORDER_DESCRIPTIONS[orderType],
         prefill: {
           name: `${fields.firstName.trim()} ${fields.lastName.trim()}`,
           email: fields.email.trim(),
@@ -531,7 +594,10 @@ function CheckoutGrid() {
         },
         theme: { color: CHECKOUT_CONFIG.razorpayModal.themeColor },
         handler: async (response) => {
-          await handlePaymentSuccess(response, selectedCountry.dial);
+          await handlePaymentSuccess(response, selectedCountry.dial, {
+            orderType,
+            amountRupees: amount / 100,
+          });
         },
         modal: { ondismiss: () => setLoading(false) },
       });
@@ -548,6 +614,7 @@ function CheckoutGrid() {
     freeOrderToken: string;
     couponCode: string;
     dialCode: string;
+    orderType: OrderType;
   }) {
     try {
       const utm = readUtmCookie();
@@ -561,6 +628,7 @@ function CheckoutGrid() {
           orderId: params.orderId,
           freeOrderToken: params.freeOrderToken,
           couponCode: params.couponCode,
+          orderType: params.orderType,
           customer: {
             firstName: fields.firstName.trim(),
             lastName: fields.lastName.trim(),
@@ -589,7 +657,14 @@ function CheckoutGrid() {
         city: fields.city.trim(),
         country: countryCode,
       });
-      router.push(buildTYUrl({ amount: 0, currency: result.currency ?? 'INR', free: true }));
+      router.push(
+        buildTYUrl({
+          amount: 0,
+          currency: result.currency ?? 'INR',
+          free: true,
+          orderType: params.orderType,
+        }),
+      );
     } catch (err) {
       setLoading(false);
       const msg = err instanceof Error ? err.message : 'Could not complete free registration.';
@@ -597,7 +672,11 @@ function CheckoutGrid() {
     }
   }
 
-  async function handlePaymentSuccess(response: RazorpayResponse, dialCode: string) {
+  async function handlePaymentSuccess(
+    response: RazorpayResponse,
+    dialCode: string,
+    order: { orderType: OrderType; amountRupees: number },
+  ) {
     try {
       // Pabbly + Meta CAPI Purchase/sales are now fired server-to-server
       // by /api/razorpay/webhook when Razorpay POSTs `payment.captured` —
@@ -613,8 +692,9 @@ function CheckoutGrid() {
       });
       router.push(
         buildTYUrl({
-          amount: CHECKOUT_CONFIG.amountRupeesNumeric,
+          amount: order.amountRupees,
           currency: CHECKOUT_CONFIG.currency,
+          orderType: order.orderType,
         }),
       );
     } catch (err) {
@@ -726,6 +806,13 @@ function CheckoutGrid() {
 
   return (
     <>
+      <MobileBumpBar
+        bumps={bumps}
+        onToggle={toggleBump}
+        hidden={bumpsInView}
+        totalRupees={finalRupees}
+      />
+
       {/* Toast */}
       {toast && (
         <div
@@ -851,16 +938,18 @@ function CheckoutGrid() {
                   event when the user picks "Working Professional". Deduped
                   once per browser via bw_ql_fired. */}
               <div id="field-occupation" className="flex flex-col">
-                <label htmlFor="occupation" className="mb-1.5 text-[13px] font-semibold" style={{ color: C.ink }}>
+                <label id="occupation-label" htmlFor="occupation" className="mb-1.5 text-[13px] font-semibold" style={{ color: C.ink }}>
                   Are you a working professional or homemaker? <span style={{ color: C.brand }}>*</span>
                 </label>
-                <div className="relative">
-                  <select
-                    id="occupation"
-                    value={fields.occupation}
-                    onChange={(e) => {
-                      const next = e.target.value as Occupation;
+                <OccupationSelect
+                  value={fields.occupation}
+                  hasError={touched.occupation && !!errors.occupation}
+                  onSelect={(next) => {
                       handleChange('occupation', next);
+                      // Selecting counts as touching the field; validate the
+                      // new value directly (handleBlur would see stale state).
+                      setTouched((t) => ({ ...t, occupation: true }));
+                      setErrors((e) => ({ ...e, occupation: undefined }));
                       if (next === 'Working Professional') {
                         void fireMetaQualifiedLeadOnce({
                           firstName: fields.firstName.trim(),
@@ -872,26 +961,12 @@ function CheckoutGrid() {
                           dialCode:  (COUNTRIES.find((c) => c.code === countryCode) ?? COUNTRIES[0]).dial,
                         });
                       }
-                    }}
-                    onBlur={() => handleBlur('occupation')}
-                    className="w-full appearance-none rounded-2xl border bg-white px-4 py-3 pr-10 text-[15px] outline-none transition-colors"
-                    style={{
-                      borderColor:
-                        touched.occupation && errors.occupation ? '#DC2626' : C.line,
-                      color: fields.occupation ? C.ink : C.inkMuted,
-                    }}
-                  >
-                    <option value="" disabled>Select an option</option>
-                    <option value="Working Professional">Working Professional</option>
-                    <option value="Homemaker">Homemaker</option>
-                  </select>
-                  <CaretDown
-                    weight="bold"
-                    aria-hidden="true"
-                    className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2"
-                    style={{ color: C.inkMuted }}
-                  />
-                </div>
+                  }}
+                  onDismiss={() => {
+                    // Closed without picking → behave like a blur.
+                    if (!fields.occupation) handleBlur('occupation');
+                  }}
+                />
                 <span
                   role="alert"
                   className={[
@@ -919,6 +994,19 @@ function CheckoutGrid() {
                 onApply={handleApplyCoupon}
                 onRemove={handleRemoveCoupon}
               />
+
+              {/* Order bumps — observed by the mobile sticky bar, which hides
+                  while this section is on screen. */}
+              <div ref={bumpsRef} id="order-bumps" className="grid grid-cols-[minmax(0,1fr)] gap-4">
+                {ORDER_BUMPS.map((b) => (
+                  <OrderBumpCard
+                    key={b.key}
+                    bump={b}
+                    checked={bumps[b.key]}
+                    onToggle={() => toggleBump(b.key)}
+                  />
+                ))}
+              </div>
             </div>
 
             <button
@@ -942,7 +1030,7 @@ function CheckoutGrid() {
                 </>
               ) : (
                 <>
-                  Place Your Order · ₹{finalRupees}
+                  Place Your Order · ₹{finalRupees.toLocaleString('en-IN')}
                   <ArrowRight weight="bold" className="h-4 w-4 transition-transform group-hover:translate-x-0.5" />
                 </>
               )}
@@ -978,17 +1066,40 @@ function CheckoutGrid() {
           initial="hidden"
           animate="show"
           aria-label="Order summary"
-          className="order-1 self-start overflow-hidden rounded-3xl p-4 sm:p-5 md:p-7 lg:order-2 lg:sticky lg:top-6 lg:p-7"
-          style={{ background: 'white', border: `1px solid ${C.line}`, boxShadow: '0 30px 80px -40px rgba(199,58,87,0.25)' }}
+          ref={summaryRef}
+          className="order-1 self-start overflow-hidden rounded-3xl p-4 sm:p-5 md:p-7 lg:order-2 lg:sticky lg:p-7"
+          style={{
+            background: 'white',
+            border: `1px solid ${C.line}`,
+            boxShadow: '0 30px 80px -40px rgba(199,58,87,0.25)',
+            top: summaryTop,
+          }}
         >
-          <OrderSummary finalRupees={finalRupees} appliedCoupon={appliedCoupon} />
+          <OrderSummary finalRupees={finalRupees} appliedCoupon={appliedCoupon} bumps={bumps} />
         </m.aside>
       </div>
     </>
   );
 }
 
-function buildTYUrl({ amount, currency, free }: { amount: number; currency: string; free?: boolean }) {
+const ORDER_DESCRIPTIONS: Record<OrderType, string> = {
+  challenge_only: '5-Day Postpartum Recovery Challenge',
+  challenge_recording: '5-Day Challenge + Recordings',
+  challenge_call: '5-Day Challenge + Private Call',
+  challenge_recording_call: '5-Day Challenge + Recordings + Private Call',
+};
+
+function buildTYUrl({
+  amount,
+  currency,
+  free,
+  orderType,
+}: {
+  amount: number;
+  currency: string;
+  free?: boolean;
+  orderType: OrderType;
+}) {
   const utm = readUtmCookie();
   const params = new URLSearchParams({ funnel: 'postpartum-5day' });
   if (utm.source) params.set('utm_source', utm.source);
@@ -1000,7 +1111,8 @@ function buildTYUrl({ amount, currency, free }: { amount: number; currency: stri
   if (typeof amount === 'number') params.set('amt', String(amount));
   if (currency) params.set('cur', currency);
   if (free) params.set('free', '1');
-  return `/thank-you?${params.toString()}`;
+  params.set('order_type', orderType);
+  return `${THANK_YOU_PATHS[orderType]}?${params.toString()}`;
 }
 
 // ── Order summary card ───────────────────────────────────────────────────────
@@ -1018,11 +1130,15 @@ const RECAP: { title: string; value: number }[] = [
 function OrderSummary({
   finalRupees,
   appliedCoupon,
+  bumps,
 }: {
   finalRupees: number;
   appliedCoupon: CouponSuccess | null;
+  bumps: BumpSelection;
 }) {
-  const discountAmount = CHECKOUT_CONFIG.amountRupeesNumeric - finalRupees;
+  const selectedBumps = ORDER_BUMPS.filter((b) => bumps[b.key]);
+  const subtotalRupees = CHECKOUT_CONFIG.amountRupeesNumeric + bumpsTotalRupees(bumps);
+  const discountAmount = subtotalRupees - finalRupees;
   // Mobile-only accordion state. lg+ ignores this and always shows content.
   const [open, setOpen] = useState(false);
 
@@ -1046,7 +1162,7 @@ function OrderSummary({
         </div>
         <div className="flex shrink-0 items-center gap-2">
           <span className="font-heading text-[22px] font-extrabold leading-none" style={{ color: C.brand }}>
-            {finalRupees === 0 ? 'FREE' : `₹${finalRupees}`}
+            {finalRupees === 0 ? 'FREE' : `₹${finalRupees.toLocaleString('en-IN')}`}
           </span>
           <span
             aria-hidden="true"
@@ -1117,6 +1233,35 @@ function OrderSummary({
         </div>
       </div>
 
+      {/* Selected add-ons */}
+      {selectedBumps.map((b) => (
+        <div
+          key={b.key}
+          className="mt-2 flex items-start gap-3 rounded-2xl p-3"
+          style={{ background: '#FFFBEB', border: '1px dashed #F59E0B' }}
+        >
+          <div
+            className="grid h-12 w-12 shrink-0 place-items-center rounded-xl sm:h-14 sm:w-14"
+            style={{ background: '#FEF3C7' }}
+          >
+            <span className="font-heading text-[10px] font-extrabold uppercase tracking-[0.12em] sm:text-[10.5px]" style={{ color: '#B45309' }}>
+              ADD-ON
+            </span>
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-[13.5px] font-semibold leading-snug sm:text-[14px]" style={{ color: C.ink }}>
+              {b.summaryTitle}
+            </p>
+            <p className="mt-0.5 text-[11px] sm:text-[11.5px]" style={{ color: C.inkMuted }}>
+              {b.summarySub}
+            </p>
+          </div>
+          <div className="shrink-0 text-right font-heading text-[14px] font-bold sm:text-[15px]" style={{ color: C.ink }}>
+            ₹{b.price.toLocaleString('en-IN')}
+          </div>
+        </div>
+      ))}
+
       {/* Included items */}
       <div className="mt-4 space-y-1.5">
         <p className="text-[10.5px] font-bold uppercase tracking-[0.16em]" style={{ color: C.inkMuted }}>
@@ -1158,7 +1303,7 @@ function OrderSummary({
       <div className="space-y-2 text-[13.5px]">
         <div className="flex justify-between" style={{ color: C.inkSoft }}>
           <span>Subtotal</span>
-          <span>₹{CHECKOUT_CONFIG.amountRupeesNumeric}</span>
+          <span>₹{subtotalRupees.toLocaleString('en-IN')}</span>
         </div>
         <div className="flex justify-between" style={{ color: C.inkSoft }}>
           <span>Total Bonus Value</span>
@@ -1185,11 +1330,11 @@ function OrderSummary({
         </span>
         <div className="text-right">
           <div className="font-heading text-[26px] font-extrabold leading-none sm:text-[32px]" style={{ color: C.brand }}>
-            {finalRupees === 0 ? 'FREE' : `₹${finalRupees}.00`}
+            {finalRupees === 0 ? 'FREE' : `₹${finalRupees.toLocaleString('en-IN')}.00`}
           </div>
-          {finalRupees < CHECKOUT_CONFIG.amountRupeesNumeric && (
+          {finalRupees < subtotalRupees && (
             <s className="text-[12px] sm:text-[12.5px]" style={{ color: C.inkMuted }}>
-              ₹{CHECKOUT_CONFIG.amountRupeesNumeric}
+              ₹{subtotalRupees.toLocaleString('en-IN')}
             </s>
           )}
         </div>
@@ -1217,6 +1362,295 @@ function OrderSummary({
       </p>
       </div>
     </>
+  );
+}
+
+// ── Order bumps ──────────────────────────────────────────────────────────────
+type OrderBump = {
+  key: keyof BumpSelection;
+  price: number;
+  badge: string;
+  badgeBg: string;
+  title: string;
+  description: string;
+  bullets: string[];
+  summaryTitle: string;
+  summarySub: string;
+  /** Short label for the mobile sticky bar. */
+  barTitle: string;
+};
+
+const ORDER_BUMPS: OrderBump[] = [
+  {
+    key: 'recording',
+    price: BUMP_PRICES.recording,
+    badge: 'Recommended',
+    badgeBg: C.brand,
+    title: 'Challenge recordings, all 5 days',
+    description:
+      'Attend live, then keep all 5 days for good. Rewatch and redo the exercises whenever you need.',
+    bullets: [
+      'Full recordings of all 5 live sessions',
+      'Lifetime access, no expiry date',
+      'Catch up if a feed or nap clashes with a live session',
+      'Redo the exercises at your own pace, as many times as you need',
+      `Your live seat is still included in the ₹${CHECKOUT_CONFIG.amountRupeesNumeric}`,
+    ],
+    summaryTitle: 'Challenge Recordings (5 days)',
+    barTitle: 'Recordings, all 5 days',
+    summarySub: 'Lifetime access · Shared after Day 5',
+  },
+  {
+    key: 'call',
+    price: BUMP_PRICES.call,
+    badge: 'One-on-one',
+    badgeBg: '#059669',
+    title: 'Private 1:1 call with Dr. Ankita',
+    description:
+      'Dr. Ankita takes your call herself. You do the exercises with her, and she tells you what to do next.',
+    bullets: [
+      'A private one-on-one call, not a group session',
+      'Do the recovery exercises live with her',
+      'Suggestions based on how your core and pelvic floor respond',
+      'Ask your questions directly, with no group and no waiting',
+      'Slot booked after registration',
+    ],
+    summaryTitle: 'Private 1:1 Call with Dr. Ankita',
+    barTitle: '1:1 call with Dr. Ankita',
+    summarySub: 'One-on-one · Book your slot after payment',
+  },
+];
+
+function OrderBumpCard({
+  bump,
+  checked,
+  onToggle,
+}: {
+  bump: OrderBump;
+  checked: boolean;
+  onToggle: () => void;
+}) {
+  const priceLabel = `₹${bump.price.toLocaleString('en-IN')}`;
+  return (
+    <label
+      htmlFor={`bump-${bump.key}`}
+      className={[
+        'relative block cursor-pointer rounded-2xl p-4 transition-[background,transform] duration-300 sm:p-5',
+        checked ? '' : 'bw-bump-idle',
+      ].join(' ')}
+      style={{
+        background: checked ? '#FFF7E6' : '#FFFCF5',
+        boxShadow: checked ? '0 10px 30px -18px rgba(217,119,6,0.6)' : undefined,
+      }}
+    >
+      {/* Dashed border drawn in SVG so the dashes can "march" around the
+          rounded corners (CSS dashed borders can't be animated). */}
+      <svg
+        aria-hidden="true"
+        className="bw-bump-border pointer-events-none absolute inset-[1px] h-[calc(100%-2px)] w-[calc(100%-2px)] overflow-visible"
+      >
+        <rect
+          x="0"
+          y="0"
+          width="100%"
+          height="100%"
+          rx="15"
+          ry="15"
+          fill="none"
+          strokeWidth="2"
+          stroke={checked ? '#D97706' : '#F59E0B'}
+        />
+      </svg>
+      <div className="relative flex items-start gap-3 sm:gap-4">
+        <input
+          id={`bump-${bump.key}`}
+          type="checkbox"
+          checked={checked}
+          onChange={onToggle}
+          className="peer sr-only"
+        />
+        <span
+          aria-hidden="true"
+          className="bw-bump-check mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg transition-colors peer-focus-visible:ring-2 peer-focus-visible:ring-amber-500 peer-focus-visible:ring-offset-2"
+          style={{
+            background: checked ? '#F59E0B' : 'white',
+            border: `2px solid ${checked ? '#F59E0B' : '#E2A33A'}`,
+          }}
+        >
+          {checked && <Check weight="bold" className="h-4 w-4 text-white" />}
+        </span>
+
+        <div className="min-w-0 flex-1">
+          <span
+            className="bw-bump-badge inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.14em] text-white"
+            style={{ background: bump.badgeBg }}
+          >
+            <span className="bw-bump-badge-dot inline-block h-1.5 w-1.5 rounded-full bg-white" />
+            {bump.badge}
+          </span>
+
+          <div className="mt-2 flex items-start justify-between gap-3">
+            <p className="font-heading text-[15px] font-bold leading-snug sm:text-[16.5px]" style={{ color: C.ink }}>
+              {bump.title}
+            </p>
+            <span className="shrink-0 font-heading text-[15px] font-extrabold sm:text-[16.5px]">
+              <span className="bw-bump-price" style={checked ? { color: '#D97706', background: 'none' } : undefined}>
+                + {priceLabel}
+              </span>
+            </span>
+          </div>
+
+          <p className="mt-1.5 text-[13px] leading-relaxed sm:text-[13.5px]" style={{ color: C.inkSoft }}>
+            {bump.description}
+          </p>
+
+          <ul className="mt-3 space-y-1.5">
+            {bump.bullets.map((t) => (
+              <li key={t} className="flex items-start gap-2 text-[12.5px] leading-snug sm:text-[13px]" style={{ color: C.inkSoft }}>
+                <Check weight="bold" className="mt-[2px] h-3.5 w-3.5 shrink-0" style={{ color: '#059669' }} />
+                <span>{t}</span>
+              </li>
+            ))}
+          </ul>
+
+          <p
+            className="mt-3 text-[11.5px] font-extrabold uppercase tracking-[0.12em]"
+            style={{ color: checked ? '#059669' : C.deep }}
+          >
+            {checked ? (
+              '✓ Added to your order'
+            ) : (
+              <>
+                <span className="bw-bump-nudge" aria-hidden="true">👉</span> Tap to add for {priceLabel} more
+              </>
+            )}
+          </p>
+        </div>
+      </div>
+    </label>
+  );
+}
+
+// ── Mobile sticky bump bar (< lg) ───────────────────────────────────────────
+// Compact add-on toggles pinned to the bottom of the screen. Shares state
+// with the full bump cards, so ticking either updates both.
+function MobileBumpBar({
+  bumps,
+  onToggle,
+  hidden,
+  totalRupees,
+}: {
+  bumps: BumpSelection;
+  onToggle: (key: keyof BumpSelection) => void;
+  hidden: boolean;
+  totalRupees: number;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  // Reserve space at the page bottom so the bar never covers the footer.
+  // offsetHeight is 0 on lg+ (display:none), so desktop gets no padding.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const apply = () => {
+      document.body.style.paddingBottom = `${el.offsetHeight}px`;
+    };
+    apply();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(apply) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', apply);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', apply);
+      document.body.style.paddingBottom = '';
+    };
+  }, []);
+
+  return (
+    <div
+      ref={ref}
+      aria-hidden={hidden}
+      className={[
+        'fixed inset-x-0 bottom-0 z-40 transition-transform duration-300 ease-out lg:hidden',
+        hidden ? 'pointer-events-none translate-y-full' : 'translate-y-0',
+      ].join(' ')}
+      style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+    >
+      <div
+        className="border-t px-3 pb-3 pt-2.5 backdrop-blur"
+        style={{
+          background: 'rgba(255,255,255,0.96)',
+          borderColor: C.line,
+          boxShadow: '0 -12px 30px -14px rgba(199,58,87,0.35)',
+        }}
+      >
+        <div className="mb-2 flex items-center justify-between gap-2 px-1">
+          <p className="text-[11px] font-extrabold uppercase tracking-[0.14em]" style={{ color: C.deep }}>
+            ✨ Add to your order
+          </p>
+          <p className="text-[12px] font-semibold" style={{ color: C.inkSoft }}>
+            Total{' '}
+            <span className="font-heading text-[14px] font-extrabold" style={{ color: C.brand }}>
+              {totalRupees === 0 ? 'FREE' : `₹${totalRupees.toLocaleString('en-IN')}`}
+            </span>
+          </p>
+        </div>
+
+        <div className="grid grid-cols-[minmax(0,1fr)] gap-2">
+          {ORDER_BUMPS.map((b) => {
+            const checked = bumps[b.key];
+            return (
+              <button
+                key={b.key}
+                type="button"
+                role="checkbox"
+                aria-checked={checked}
+                tabIndex={hidden ? -1 : 0}
+                onClick={() => onToggle(b.key)}
+                className={[
+                  'flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left transition-colors',
+                  checked ? '' : 'bw-bump-idle',
+                ].join(' ')}
+                style={{
+                  background: checked ? '#FFF7E6' : '#FFFCF5',
+                  border: `1.5px dashed ${checked ? '#D97706' : '#F59E0B'}`,
+                }}
+              >
+                <span
+                  aria-hidden="true"
+                  className="bw-bump-check grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors"
+                  style={{
+                    background: checked ? '#F59E0B' : 'white',
+                    border: `2px solid ${checked ? '#F59E0B' : '#E2A33A'}`,
+                  }}
+                >
+                  {checked && <Check weight="bold" className="h-3.5 w-3.5 text-white" />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-heading text-[13.5px] font-bold leading-tight" style={{ color: C.ink }}>
+                    {b.barTitle}
+                  </span>
+                  <span
+                    className="mt-0.5 block text-[10.5px] font-extrabold uppercase tracking-[0.1em]"
+                    style={{ color: checked ? '#059669' : C.deep }}
+                  >
+                    {checked ? '✓ Added' : 'Tap to add'}
+                  </span>
+                </span>
+                <span className="shrink-0 font-heading text-[14px] font-extrabold">
+                  <span
+                    className="bw-bump-price"
+                    style={checked ? { color: '#D97706', background: 'none' } : undefined}
+                  >
+                    +₹{b.price.toLocaleString('en-IN')}
+                  </span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1409,6 +1843,142 @@ function PhoneInput({
             )}
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+// ── Occupation select (custom listbox — native <select> popups can't be themed)
+const OCCUPATION_OPTIONS: Exclude<Occupation, ''>[] = ['Working Professional', 'Homemaker'];
+
+function OccupationSelect({
+  value,
+  hasError,
+  onSelect,
+  onDismiss,
+}: {
+  value: Occupation;
+  hasError: boolean;
+  onSelect: (v: Exclude<Occupation, ''>) => void;
+  onDismiss: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [active, setActive] = useState(0);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const btnRef = useRef<HTMLButtonElement>(null);
+
+  // Close on outside click.
+  useEffect(() => {
+    if (!open) return;
+    function handle(e: MouseEvent) {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+        onDismiss();
+      }
+    }
+    document.addEventListener('mousedown', handle);
+    return () => document.removeEventListener('mousedown', handle);
+  }, [open, onDismiss]);
+
+  function openList() {
+    const idx = OCCUPATION_OPTIONS.indexOf(value as Exclude<Occupation, ''>);
+    setActive(idx >= 0 ? idx : 0);
+    setOpen(true);
+  }
+
+  function choose(i: number) {
+    onSelect(OCCUPATION_OPTIONS[i]);
+    setOpen(false);
+    btnRef.current?.focus();
+  }
+
+  function onKeyDown(e: React.KeyboardEvent) {
+    if (!open) {
+      if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
+        e.preventDefault();
+        openList();
+      }
+      return;
+    }
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActive((a) => (a + 1) % OCCUPATION_OPTIONS.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActive((a) => (a - 1 + OCCUPATION_OPTIONS.length) % OCCUPATION_OPTIONS.length);
+    } else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      choose(active);
+    } else if (e.key === 'Escape' || e.key === 'Tab') {
+      setOpen(false);
+      onDismiss();
+    }
+  }
+
+  const isValid = !!value && !hasError;
+
+  return (
+    <div ref={wrapRef} className="relative">
+      <button
+        ref={btnRef}
+        id="occupation"
+        type="button"
+        role="combobox"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-controls="occupation-listbox"
+        aria-labelledby="occupation-label"
+        aria-invalid={hasError}
+        onClick={() => (open ? (setOpen(false), onDismiss()) : openList())}
+        onKeyDown={onKeyDown}
+        className="flex w-full items-center justify-between gap-2 rounded-2xl bg-white px-4 py-3 text-left text-[15px] transition-colors focus:outline-none"
+        style={{
+          color: value ? C.ink : C.inkMuted,
+          border: `1px solid ${hasError ? '#FCA5A5' : open || isValid ? C.brand : C.line}`,
+          boxShadow: hasError ? '0 0 0 3px #FEE2E2' : open ? `0 0 0 3px ${C.blush}` : 'none',
+        }}
+      >
+        <span className="truncate">{value || 'Select an option'}</span>
+        <CaretDown
+          weight="bold"
+          aria-hidden="true"
+          className={`h-4 w-4 shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+          style={{ color: open ? C.brand : C.inkMuted }}
+        />
+      </button>
+
+      {open && (
+        <ul
+          id="occupation-listbox"
+          role="listbox"
+          aria-labelledby="occupation-label"
+          className="absolute left-0 right-0 top-[calc(100%+6px)] z-30 overflow-hidden rounded-2xl p-1.5 shadow-xl"
+          style={{ background: 'white', border: `1px solid ${C.line}`, boxShadow: '0 20px 40px -20px rgba(199,58,87,0.35)' }}
+        >
+          {OCCUPATION_OPTIONS.map((opt, i) => {
+            const selected = opt === value;
+            const highlighted = i === active;
+            return (
+              <li
+                key={opt}
+                role="option"
+                aria-selected={selected}
+                onMouseEnter={() => setActive(i)}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => choose(i)}
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-[14.5px] transition-colors"
+                style={{
+                  background: highlighted ? C.blush : 'transparent',
+                  color: selected || highlighted ? C.deep : C.ink,
+                  fontWeight: selected ? 600 : 500,
+                }}
+              >
+                {opt}
+                {selected && <Check weight="bold" className="h-4 w-4 shrink-0" style={{ color: C.brand }} />}
+              </li>
+            );
+          })}
+        </ul>
       )}
     </div>
   );
